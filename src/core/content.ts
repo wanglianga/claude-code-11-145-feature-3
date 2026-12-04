@@ -32,14 +32,24 @@ function canonicalAst(node: AstNode): string {
       const v = parseDecimal(node.raw)!;
       return `n(${v.num}/${v.den})`;
     }
+    case 'bool':
+      return `b(${node.value ? 'T' : 'F'})`;
+    case 'str':
+      return `s(${JSON.stringify(node.value)})`;
     case 'ref':
       return `r(${formatAddr(node.addr)})`;
     case 'un':
       return `u(-,${canonicalAst(node.operand)})`;
     case 'bin':
       return `b(${node.op},${canonicalAst(node.left)},${canonicalAst(node.right)})`;
+    case 'compare':
+      return `c(${node.op},${canonicalAst(node.left)},${canonicalAst(node.right)})`;
     case 'sum':
       return `s(${formatRect(node.rect)})`;
+    case 'region':
+      return `g(${formatRect(node.rect)})`;
+    case 'call':
+      return `f(${node.name},${node.args.map(canonicalAst).join(',')})`;
   }
 }
 

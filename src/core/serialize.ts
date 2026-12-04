@@ -1,7 +1,7 @@
 import type { CellAddr } from './address';
 import { formatAddr, inBounds, parseAddr } from './address';
 import type { WorkbookEngine } from './engine';
-import { toDisplayString } from './rational';
+import { isArrayValue, scalarDisplay, scalarExact, scalarOf } from './value';
 
 export const PROJECT_FORMAT = 'local-formula-spreadsheet/project';
 export const PROJECT_VERSION = 1;
@@ -142,12 +142,24 @@ export function buildComputationReport(engine: WorkbookEngine, nowIso: string): 
       continue;
     }
     evaluated++;
+    const result = rt.result ?? (rt.value ? { kind: 'num' as const, value: rt.value } : undefined);
+    const first = result ? scalarOf(result) : undefined;
+    const display = result
+      ? isArrayValue(result)
+        ? `数组 ${result.rows}×${result.cols}：${scalarDisplay(first!)}`
+        : scalarDisplay(result)
+      : '0';
+    const exact = result
+      ? isArrayValue(result)
+        ? `${result.rows}×${result.cols}`
+        : scalarExact(result)
+      : '0/1';
     items.push({
       addr,
       formula: c.raw,
       state: 'evaluated',
-      display: rt.value ? toDisplayString(rt.value) : '0',
-      exact: rt.value ? `${rt.value.num}/${rt.value.den}` : '0/1',
+      display,
+      exact,
       steps: rt.steps?.map((s) => ({ ...s })),
     });
   }

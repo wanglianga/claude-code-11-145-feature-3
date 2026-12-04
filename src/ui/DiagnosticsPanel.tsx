@@ -5,14 +5,24 @@ interface Props {
   version: unknown;
 }
 
-/** 诊断面板：四套修订、逻辑边/实际矩形、反查访问、重建、任务代次与等待。 */
+/** 诊断面板：五套修订、逻辑边/实际矩形、反查访问、重建、任务代次、溢出所有权。 */
 export function DiagnosticsPanel({ engine, version }: Props) {
   void version;
   const d = engine.getDiagnostics();
   const revs = engine.getSnapshot();
   return (
     <div className="side-section">
-      <h3>引擎诊断（真实工作量，非存储名称）</h3>
+      <h3>
+        引擎诊断（真实工作量，非存储名称）
+        <button
+          type="button"
+          className="cancel-recalc-btn"
+          title="使当前已调度但未执行的重算代次失效（旧任务不得占格）"
+          onClick={() => engine.cancelRecalc()}
+        >
+          取消待算
+        </button>
+      </h3>
       <dl className="diag-grid">
         <dt>内容修订</dt>
         <dd>{revs.content}</dd>
@@ -22,6 +32,8 @@ export function DiagnosticsPanel({ engine, version }: Props) {
         <dd>{revs.task}</dd>
         <dt>显示修订</dt>
         <dd>{revs.display}</dd>
+        <dt>溢出所有权修订</dt>
+        <dd>{revs.spill}</dd>
         <dt>逻辑订阅边</dt>
         <dd>{d.logicalEdges}</dd>
         <dt>实际矩形</dt>
@@ -44,10 +56,21 @@ export function DiagnosticsPanel({ engine, version }: Props) {
         <dd>{d.lastEvalCount}</dd>
         <dt>上代耗时</dt>
         <dd>{d.lastDurationMs.toFixed(2)} ms</dd>
+        <dt>溢出锚（成功/冲突）</dt>
+        <dd>
+          {d.spillAnchors} / {d.spillConflicts}
+        </dd>
+        <dt>派生格存量</dt>
+        <dd>{d.spillDerivedCells}</dd>
+        <dt>所有权查询访问</dt>
+        <dd>{d.spillLookups}</dd>
+        <dt>溢出规划轮次</dt>
+        <dd>{d.spillPlanGenerations}</dd>
       </dl>
       <div style={{ marginTop: 8, color: 'var(--muted)', lineHeight: 1.6 }}>
         错误统计：语法 {d.errorsByCode.PARSE} · 循环 {d.errorsByCode.CYCLE} · 依赖{' '}
-        {d.errorsByCode.DEPENDENCY} · 类型 {d.errorsByCode.TYPE} · 除 0 {d.errorsByCode.DIV0}
+        {d.errorsByCode.DEPENDENCY} · 类型 {d.errorsByCode.TYPE} · 除 0 {d.errorsByCode.DIV0} ·
+        空筛选 {d.errorsByCode.EMPTY} · 溢出冲突 {d.errorsByCode.SPILL}
       </div>
     </div>
   );

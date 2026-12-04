@@ -1,11 +1,28 @@
+import { formatAddr, formatRect, addrKey, keyToAddr } from './address';
 import type { CellAddr, Rect } from './address';
-import { addrKey, formatAddr, keyToAddr, MAX_COLS, MAX_ROWS } from './address';
-import type { CellContent } from './content';
-import { buildContent } from './content';
+import { buildContent, type CellContent } from './content';
 import { DependencyGraph } from './graph';
 import { EvalFailure, ERROR_CODE_TEXT, type EvalErrorCode } from './errors';
-import { evaluate, type CellReader, type EvalStep } from './evaluator';
+import { evaluateValue, type EvalStep, type ValueReader } from './evaluator';
 import type { Rational } from './rational';
+import {
+  BLANK,
+  isArrayValue,
+  numScalar,
+  scalarDisplay,
+  scalarExact,
+  scalarOf,
+  textScalar,
+  type ArrayValue,
+  type CellValue,
+} from './value';
+import {
+  planSpills,
+  SpillIndex,
+  type Ownership,
+  type SpillBlocker,
+  type SpillOverviewAnchor,
+} from './spill';
 
 export type CellStatus = 'ok' | 'error' | 'waiting';
 
@@ -18,7 +35,10 @@ export interface CellFailure {
 
 export interface CellRuntime {
   status: CellStatus;
+  /** 标量数值结果（仅顶层为数值时保留，兼容既有读取与报告）。 */
   value?: Rational;
+  /** 完整值：标量（含布尔/文本）或动态数组。 */
+  result?: CellValue;
   failure?: CellFailure;
   steps?: EvalStep[];
 }
@@ -33,6 +53,8 @@ export interface Revisions {
   graph: number;
   task: number;
   display: number;
+  /** 溢出所有权索引整代提交修订。 */
+  spill: number;
 }
 
 export interface Diagnostics {
@@ -48,12 +70,26 @@ export interface Diagnostics {
   lastEvalCount: number;
   lastDurationMs: number;
   errorsByCode: Record<EvalErrorCode, number>;
+  spillAnchors: number;
+  spillConflicts: number;
+  spillDerivedCells: number;
+  spillLookups: number;
+  spillPlanGenerations: number;
 }
 
 export interface RangeView {
   owner: string;
   rect: Rect;
   label: string;
+}
+
+/** 网格渲染所需的一格展示信息（显式输入 / 公式锚 / 溢出派生格统一入口）。 */
+export interface CellDisplayInfo {
+  text: string;
+  cls: string;
+  title: string;
+  derived: boolean;
+  owner?: Ownership;
 }
 
 const EMPTY_RUNTIME: CellRuntime = { status: 'ok' };
@@ -63,16 +99,42 @@ interface UndoEntry {
   after: Map<string, string>;
 }
 
+/** 一代内一次求值通过的会话：结果/失败/步骤按公式 key 备忘，活动集防重入循环。 */
+interface EvalSession {
+  results: Map<string, CellValue>;
+  failures: Map<string, EvalFailure>;
+  stepsByKey: Map<string, EvalStep[]>;
+  active: Set<string>;
+  reader: ValueReader;
+  /** 本代静态结构性错误键（循环/依赖/解析），按需求值时拒绝进入。 */
+  structuralKeys: Set<string>;
+  /** 权威通过所用的本轮成功锚所有权映射（地址 key -> 所有权）。 */
+  hintOwners: Map<string, Ownership>;
+  /** 本轮冲突候选矩形内的地址 key -> 冲突锚 key。 */
+  blockedCells: Map<string, string>;
+  blockedKeys: Set<string>;
+  /** 本会话是否使用本轮规划提示（第二遍）；否则读上一代已确认索引（第一遍）。 */
+  useHint: boolean;
+}
+
 /**
- * 工作簿引擎：内容、依赖资格、重算任务、确认显示四套修订各自独立递增。
- * 一次批量编辑先形成完整新内容，再重建依赖、启动新一代重算，
- * 结果只按代次确认，旧任务晚到一律丢弃，绝不回填混合新旧值。
+ * 工作簿引擎：内容、依赖资格、重算任务、确认显示、溢出所有权各自独立持版。
+ *
+ * 一代重算：
+ * 1. 静态依赖分类（拓扑 + SCC）落定语法/循环/依赖错误；
+ * 2. 第一遍求值发现所有锚的候选数组（溢出解析只走上一代已确认索引 + 按需求值）；
+ * 3. planSpills 先得到全部候选形状，统一核表界/原输入/别的锚/候选相交；
+ * 4. 第二遍权威求值：派生读取只走本轮规划的新所有权，冲突块按障碍处理，
+ *    保证普通公式读到的是当前锚数组的对应值，收缩后尾部立即消失；
+ * 5. 代次闸通过后 SpillIndex 原子替换、运行态统一合并——成功才换旧溢出，
+ *    冲突锚显示 #SPILL! 且整块旧派生区撤下，绝不半旧半新。
  */
 export class WorkbookEngine {
   private contents = new Map<string, CellContent>();
   private runtime = new Map<string, CellRuntime>();
   private graph = new DependencyGraph();
-  private revisions: Revisions = { content: 0, graph: 0, task: 0, display: 0 };
+  private spillIndex = new SpillIndex();
+  private revisions: Revisions = { content: 0, graph: 0, task: 0, display: 0, spill: 0 };
   private taskGen = 0;
   private staleDropped = 0;
   private lastEvalCount = 0;
@@ -156,6 +218,115 @@ export class WorkbookEngine {
     return this.cycleMembers.get(addrKey(addr));
   }
 
+  // —— 动态数组 / 溢出只读 API ——
+
+  /** 某格若是溢出派生格，返回来源锚与偏移（UI 只读身份与提示用）。 */
+  getOwnership(addr: CellAddr): Ownership | undefined {
+    return this.spillIndex.ownershipAt(addr);
+  }
+
+  getSpillOverview(): SpillOverviewAnchor[] {
+    return this.spillIndex.overview();
+  }
+
+  getSpillStats(): {
+    anchors: number;
+    conflicts: number;
+    derivedCells: number;
+    lookups: number;
+    generations: number;
+  } {
+    return {
+      anchors: this.spillIndex.anchorCount,
+      conflicts: this.spillIndex.conflictCount,
+      derivedCells: this.spillIndex.derivedCellCount,
+      lookups: this.spillIndex.lookupVisits,
+      generations: this.spillIndex.planGenerations,
+    };
+  }
+
+  /** 网格统一显示入口：显式内容、公式锚运行态、溢出派生值。 */
+  getCellDisplay(addr: CellAddr): CellDisplayInfo {
+    const key = addrKey(addr);
+    const content = this.contents.get(key);
+
+    if (content) {
+      if (content.kind === 'number') {
+        return {
+          text: scalarDisplay(numScalar(content.value!)),
+          cls: 'num',
+          title: `数值（精确 ${content.value!.num}/${content.value!.den}）`,
+          derived: false,
+        };
+      }
+      if (content.kind === 'text') {
+        return { text: content.raw, cls: 'text', title: '文本', derived: false };
+      }
+      if (content.kind === 'blank') {
+        return { text: '', cls: 'blank', title: '', derived: false };
+      }
+
+      const rt = this.runtime.get(key);
+      const raw = content.raw;
+      if (!rt || rt.status === 'waiting') {
+        return { text: '计算中…', cls: 'waiting', title: raw, derived: false };
+      }
+      if (rt.status === 'error') {
+        return {
+          text: rt.failure?.label ?? '#错误!',
+          cls: 'error',
+          title: `${raw}\n${rt.failure?.detail ?? ''}\n来源：${rt.failure?.sources.join(', ') || '无'}`,
+          derived: false,
+        };
+      }
+
+      const value: CellValue = rt.result ?? (rt.value ? numScalar(rt.value) : BLANK);
+      const s = scalarOf(value);
+      const cls =
+        s.kind === 'num'
+          ? 'formula-ok'
+          : s.kind === 'bool'
+            ? 'bool'
+            : s.kind === 'text'
+              ? 'text-formula'
+              : 'formula-ok';
+      const anchorSpill = this.spillIndex.anchorByKey(key);
+      const spillLine =
+        value.kind === 'array'
+          ? `\n动态数组 ${value.rows}×${value.cols}，输出区 ${
+              anchorSpill ? formatRect(anchorSpill.rect) : '（未占用）'
+            }`
+          : '';
+      return {
+        text: scalarDisplay(s),
+        cls,
+        title: `${raw}\n精确值：${scalarExact(s)}${spillLine}`,
+        derived: false,
+      };
+    }
+
+    const owner = this.spillIndex.ownershipAt(addr);
+    if (owner) {
+      const s = this.spillIndex.derivedScalar(addr) ?? BLANK;
+      const cls = [
+        'derived-cell',
+        s.kind === 'num' ? 'num' : s.kind === 'bool' ? 'bool' : s.kind === 'text' ? 'text' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return {
+        text: scalarDisplay(s),
+        cls,
+        title:
+          `动态数组派生格（只读，不能直接编辑）\n来源锚 ${formatAddr(owner.anchor)}：${this.getRaw(owner.anchor)}\n` +
+          `偏移：相对锚向下 ${owner.offsetRow + 1} 行、向右 ${owner.offsetCol + 1} 列\n当前值：${scalarDisplay(s) || '（空）'}`,
+        derived: true,
+        owner,
+      };
+    }
+    return { text: '', cls: 'blank', title: '', derived: false };
+  }
+
   getDiagnostics(): Diagnostics {
     const errorsByCode: Record<EvalErrorCode, number> = {
       PARSE: 0,
@@ -163,12 +334,15 @@ export class WorkbookEngine {
       DEPENDENCY: 0,
       TYPE: 0,
       DIV0: 0,
+      EMPTY: 0,
+      SPILL: 0,
     };
     let waitingCells = 0;
     for (const rt of this.runtime.values()) {
       if (rt.status === 'waiting') waitingCells++;
       else if (rt.failure) errorsByCode[rt.failure.code]++;
     }
+    const spill = this.getSpillStats();
     return {
       logicalEdges: this.graph.logicalEdgeCount,
       actualRanges: this.graph.allRanges.length,
@@ -182,6 +356,11 @@ export class WorkbookEngine {
       lastEvalCount: this.lastEvalCount,
       lastDurationMs: this.lastDurationMs,
       errorsByCode,
+      spillAnchors: spill.anchors,
+      spillConflicts: spill.conflicts,
+      spillDerivedCells: spill.derivedCells,
+      spillLookups: spill.lookups,
+      spillPlanGenerations: spill.generations,
     };
   }
 
@@ -289,6 +468,13 @@ export class WorkbookEngine {
     });
   }
 
+  /** 取消当前已调度但尚未执行的重算代次（旧任务不得再占格）。 */
+  cancelRecalc(): void {
+    this.taskGen++;
+    this.bump('task');
+    this.emit();
+  }
+
   /** 同步执行当前代重算（测试与导入需要确定性）。 */
   recalcNow(): void {
     this.taskGen++;
@@ -308,9 +494,7 @@ export class WorkbookEngine {
   }
 
   /**
-   * 执行一代重算：
-   * 全量公式节点做拓扑分类 → 循环 SCC / 依赖错误 → 拓扑序求值。
-   * 代次不符则整代结果丢弃，绝不回填。
+   * 执行一代重算（流程见类注释）。代次不符则整代结果丢弃，绝不回填或占格。
    */
   private runRecalc(gen: number): void {
     const started =
@@ -330,41 +514,7 @@ export class WorkbookEngine {
     const nextRuntime = new Map<string, CellRuntime>();
     let evalCount = 0;
 
-    const reader: CellReader = {
-      self: { row: 0, col: 0 },
-      kindOf: (addr) => this.contents.get(addrKey(addr))?.kind ?? 'blank',
-      readNumber: (addr) => {
-        const c = this.contents.get(addrKey(addr));
-        if (!c || c.kind === 'blank') return { num: 0n, den: 1n };
-        if (c.kind === 'number') return c.value!;
-        if (c.kind === 'text') {
-          throw new EvalFailure(
-            'TYPE',
-            `格 ${formatAddr(addr)} 是文本「${c.raw}」，不能作为数值读取`,
-            [addr],
-          );
-        }
-        // 公式格：只可能读到已确认的结果（拓扑序保证），错误则依赖失败
-        const rt = nextRuntime.get(addrKey(addr));
-        if (rt?.status === 'error') {
-          throw new EvalFailure(
-            'DEPENDENCY',
-            `格 ${formatAddr(addr)} 处于错误状态（${rt.failure?.label ?? ''}），其结果不可用`,
-            [addr],
-          );
-        }
-        if (rt?.status === 'waiting' || !rt?.value) {
-          throw new EvalFailure(
-            'DEPENDENCY',
-            `格 ${formatAddr(addr)} 尚未完成求值`,
-            [addr],
-          );
-        }
-        return rt.value;
-      },
-    };
-
-    // 第一遍：结构性错误（解析失败、循环 SCC、依赖错误）先落定
+    // 结构性错误（解析失败、循环 SCC、依赖错误）先落定
     for (const key of formulaKeys) {
       const content = this.contents.get(key)!;
       if (content.parseError) {
@@ -404,24 +554,109 @@ export class WorkbookEngine {
             sources,
           },
         });
-        continue;
       }
     }
 
-    // 第二遍：严格按拓扑序求值，保证读到的公式依赖都已在本代确认
+    // —— 第一遍：发现候选数组（溢出解析走上一代已确认索引） ——
+    const pass1 = this.runPass(order, structuralErrorKeys, {
+      useHint: false,
+      hintOwners: new Map(),
+      blockedCells: new Map(),
+      blockedKeys: new Set(),
+    });
+
+    const candidates: { key: string; anchor: CellAddr; array: ArrayValue }[] = [];
+    for (const key of order) {
+      const v = pass1.results.get(key);
+      if (v && isArrayValue(v)) candidates.push({ key, anchor: keyToAddr(key), array: v });
+    }
+    const plans = planSpills(candidates, (k) => this.contents.has(k));
+
+    // —— 由全部候选规划构造第二遍的新所有权提示（只含本轮成功锚） ——
+    const hintOwners = new Map<string, Ownership>();
+    const blockedCells = new Map<string, string>();
+    const blockedKeys = new Set<string>();
+    for (const p of plans.values()) {
+      if (p.conflict) {
+        blockedKeys.add(p.key);
+        for (let r = p.rect.top; r <= p.rect.bottom; r++) {
+          for (let c = p.rect.left; c <= p.rect.right; c++) {
+            blockedCells.set(`${r}:${c}`, p.key);
+          }
+        }
+      } else {
+        for (let r = 0; r < p.array.rows; r++) {
+          for (let c = 0; c < p.array.cols; c++) {
+            hintOwners.set(addrKey({ row: p.anchor.row + r, col: p.anchor.col + c }), {
+              anchorKey: p.key,
+              anchor: p.anchor,
+              offsetRow: r,
+              offsetCol: c,
+            });
+          }
+        }
+      }
+    }
+
+    // —— 第二遍：权威求值，派生读取只追本轮新锚数组 ——
+    const pass2 = this.runPass(order, structuralErrorKeys, {
+      useHint: true,
+      hintOwners,
+      blockedCells,
+      blockedKeys,
+    });
+
+    const finished =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    // 代次闸：旧任务晚到，整代结果丢弃，不允许回填或占格
+    if (gen !== this.taskGen) {
+      this.staleDropped++;
+      return;
+    }
+
+    // —— 统一提交溢出所有权：运行期出错的锚不建所有权；数组以第二遍为准 ——
+    const skipCommitKeys = new Set<string>();
+    const authoritativeArrays = new Map<string, ArrayValue>();
+    for (const key of order) {
+      const plan = plans.get(key);
+      if (!plan || plan.conflict) continue;
+      const v2 = pass2.results.get(key);
+      const f2 = pass2.failures.get(key);
+      if (f2 || !v2 || !isArrayValue(v2)) skipCommitKeys.add(key);
+      else authoritativeArrays.set(key, v2);
+    }
+    this.spillIndex.commit(plans, gen, { skipKeys: skipCommitKeys, arrays: authoritativeArrays });
+
+    // —— 汇总本代运行态（第二遍结果为准；冲突锚覆盖为 SPILL） ——
     for (const key of order) {
       const content = this.contents.get(key);
       if (!content || content.kind !== 'formula' || content.parseError) continue;
       if (cycleNodes.has(key) || dependencyNodes.has(key)) continue;
-      const addr = keyToAddr(key);
-      const steps: EvalStep[] = [];
-      try {
-        reader.self = addr;
-        const value = evaluate(content.ast!, content.raw.slice(1), reader, steps);
-        nextRuntime.set(key, { status: 'ok', value, steps });
+
+      const steps = pass2.stepsByKey.get(key) ?? [];
+      const plan = plans.get(key);
+
+      if (plan?.conflict) {
+        const blockers = plan.blockers;
+        nextRuntime.set(key, {
+          status: 'error',
+          steps,
+          failure: {
+            code: 'SPILL',
+            label: ERROR_CODE_TEXT.SPILL,
+            detail: `候选输出 ${formatRect(plan.rect)}（${plan.array.rows}×${plan.array.cols}）无法整体放置：${blockers
+              .map((b) => b.label)
+              .join('；')}。整块旧派生区已撤下，原输入未被触碰；清除障碍后下一次重算自动恢复`,
+            sources: [...new Set(blockers.map((b: SpillBlocker) => formatAddr(b.addr)))],
+          },
+        });
         evalCount++;
-      } catch (e) {
-        const f = e instanceof EvalFailure ? e : new EvalFailure('TYPE', String(e));
+        continue;
+      }
+
+      const f = pass2.failures.get(key);
+      if (f) {
         nextRuntime.set(key, {
           status: 'error',
           steps,
@@ -432,16 +667,31 @@ export class WorkbookEngine {
             sources: f.sourceLabels(),
           },
         });
+        continue;
       }
-    }
 
-    const finished =
-      typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const value = pass2.results.get(key);
+      if (!value) {
+        nextRuntime.set(key, {
+          status: 'error',
+          failure: {
+            code: 'DEPENDENCY',
+            label: ERROR_CODE_TEXT.DEPENDENCY,
+            detail: '本格未完成求值',
+            sources: [],
+          },
+        });
+        continue;
+      }
 
-    // 代次闸：旧任务晚到，整代结果丢弃，不允许回填
-    if (gen !== this.taskGen) {
-      this.staleDropped++;
-      return;
+      const scalar = scalarOf(value);
+      nextRuntime.set(key, {
+        status: 'ok',
+        result: value,
+        value: scalar.kind === 'num' ? scalar.value : undefined,
+        steps,
+      });
+      evalCount++;
     }
 
     // 清除已消失公式格的旧运行态，合并新结果
@@ -453,25 +703,176 @@ export class WorkbookEngine {
     this.runtime = merged;
     this.lastEvalCount = evalCount;
     this.lastDurationMs = finished - started;
+    this.bump('spill');
     this.bump('display');
     this.emit();
   }
 
+  /**
+   * 执行一遍拓扑序求值；会话内按 key 备忘，按需求值与活动集循环闸
+   * 都在 demandEval / resolveRead 中处理。
+   */
+  private runPass(
+    order: string[],
+    structuralErrorKeys: Set<string>,
+    hint: Pick<EvalSession, 'useHint' | 'hintOwners' | 'blockedCells' | 'blockedKeys'>,
+  ): {
+    results: Map<string, CellValue>;
+    failures: Map<string, EvalFailure>;
+    stepsByKey: Map<string, EvalStep[]>;
+  } {
+    const session: EvalSession = {
+      results: new Map(),
+      failures: new Map(),
+      stepsByKey: new Map(),
+      active: new Set(),
+      reader: { self: { row: 0, col: 0 }, readValue: (addr) => this.resolveRead(addr, session) },
+      structuralKeys: structuralErrorKeys,
+      ...hint,
+    };
+
+    // 拓扑序驱动；已被按需求值的格直接采用其备忘结果/原始失败。
+    for (const key of order) {
+      if (session.results.has(key) || session.failures.has(key)) continue;
+      try {
+        this.demandEval(key, session, structuralErrorKeys);
+      } catch {
+        // 失败已记入 session.failures，运行态汇总阶段统一落定
+      }
+    }
+
+    return {
+      results: session.results,
+      failures: session.failures,
+      stepsByKey: session.stepsByKey,
+    };
+  }
+
+  /** 求值期格读取：显式内容优先；否则按本轮提示或上一代所有权追到锚数组。 */
+  private resolveRead(addr: CellAddr, session: EvalSession): CellValue {
+    const key = addrKey(addr);
+    const content = this.contents.get(key);
+
+    if (content) {
+      if (content.kind === 'number') return numScalar(content.value!);
+      if (content.kind === 'text') return textScalar(content.raw);
+      if (content.kind === 'blank') return BLANK;
+      // 公式格：语法错误 / 静态循环或依赖结构中的格对下游一律表现为依赖错误，
+      // 与既有“错误格不可读”语义一致（原始错误仍由该格自身运行态展示）。
+      if (content.parseError || session.structuralKeys.has(key)) {
+        throw new EvalFailure(
+          'DEPENDENCY',
+          `格 ${formatAddr(addr)} 存在语法、循环或依赖错误，其结果不可用`,
+          [addr],
+        );
+      }
+      // 第二遍中，被裁决冲突的锚其输出整块撤下：任何对锚本身的读取按依赖错误处理
+      if (session.useHint && session.blockedKeys.has(key)) {
+        throw new EvalFailure(
+          'DEPENDENCY',
+          `格 ${formatAddr(addr)} 的动态数组溢出冲突（#SPILL!），该锚整块旧派生区已撤下`,
+          [addr],
+        );
+      }
+      return this.demandEval(key, session, session.structuralKeys);
+    }
+
+    let owner: Ownership | undefined;
+    if (session.useHint) {
+      owner = session.hintOwners.get(key);
+      if (!owner && session.blockedCells.has(key)) {
+        const blockedKey = session.blockedCells.get(key)!;
+        throw new EvalFailure(
+          'DEPENDENCY',
+          `格 ${formatAddr(addr)} 属于冲突锚 ${formatAddr(keyToAddr(blockedKey))} 的候选溢出区，该块已撤下`,
+          [addr],
+        );
+      }
+    } else {
+      // 第一遍：沿上一代已确认所有权解析（计数真实访问），锚按当前公式重新求值
+      owner = this.spillIndex.resolveOwnership(addr);
+    }
+
+    if (owner) {
+      const anchorValue = this.demandEval(owner.anchorKey, session, session.structuralKeys);
+      if (isArrayValue(anchorValue)) {
+        const rr = addr.row - owner.anchor.row;
+        const cc = addr.col - owner.anchor.col;
+        if (rr >= 0 && rr < anchorValue.rows && cc >= 0 && cc < anchorValue.cols) {
+          return anchorValue.data[rr][cc];
+        }
+      }
+      // 新数组已不覆盖该位置（范围收缩）：尾巴立即按空白处理，绝不留旧值
+      return BLANK;
+    }
+    return BLANK;
+  }
+
+  /** 按需求值一个公式 key（会话备忘 + 活动集循环闸）。 */
+  private demandEval(
+    key: string,
+    session: EvalSession,
+    structuralErrorKeys: Set<string>,
+  ): CellValue {
+    const cached = session.results.get(key);
+    if (cached) return cached;
+    const failed = session.failures.get(key);
+    if (failed) {
+      throw new EvalFailure(
+        'DEPENDENCY',
+        `格 ${formatAddr(keyToAddr(key))} 处于错误状态（${ERROR_CODE_TEXT[failed.code]}），其结果不可用`,
+        [keyToAddr(key)],
+      );
+    }
+    if (session.active.has(key)) {
+      throw new EvalFailure(
+        'CYCLE',
+        `锚 ${formatAddr(keyToAddr(key))} 经溢出派生位置间接引用自身，依赖环不能递归重入`,
+        [keyToAddr(key)],
+      );
+    }
+    const content = this.contents.get(key);
+    if (!content?.ast) {
+      throw new EvalFailure('PARSE', content?.parseError ?? '公式无法解析', [keyToAddr(key)]);
+    }
+    if (structuralErrorKeys.has(key)) {
+      throw new EvalFailure('DEPENDENCY', `格 ${formatAddr(keyToAddr(key))} 位于循环或依赖错误结构中`, [
+        keyToAddr(key),
+      ]);
+    }
+
+    session.active.add(key);
+    const steps: EvalStep[] = [];
+    session.stepsByKey.set(key, steps);
+    const prevSelf = session.reader.self;
+    session.reader.self = keyToAddr(key);
+    try {
+      const value = evaluateValue(content.ast, content.raw.slice(1), session.reader, steps);
+      session.results.set(key, value);
+      return value;
+    } catch (e) {
+      const f = e instanceof EvalFailure ? e : new EvalFailure('TYPE', String(e), [keyToAddr(key)]);
+      session.failures.set(key, f);
+      throw f;
+    } finally {
+      session.active.delete(key);
+      session.reader.self = prevSelf;
+    }
+  }
+
   // —— 整体替换（导入/样表） ——
 
-  /** 从原始输入全量重建：重新解析、重建依赖并求值，不读取任何缓存结果。 */
+  /** 从原始输入全量重建：重新解析、重建依赖与溢出并求值，不读取任何缓存结果。 */
   replaceAll(rawEntries: { addr: CellAddr; raw: string }[]): void {
     this.contents = new Map();
     this.runtime = new Map();
     this.graph.reset();
+    this.spillIndex.reset();
     this.undoStack = [];
     this.redoStack = [];
-    const edits: Edit[] = [];
     for (const { addr, raw } of rawEntries) {
       if (raw.trim() === '') continue;
-      const key = addrKey(addr);
-      this.contents.set(key, buildContent(addr, raw));
-      edits.push({ addr, raw });
+      this.contents.set(addrKey(addr), buildContent(addr, raw));
     }
     this.bump('content');
     for (const c of this.contents.values()) {
@@ -486,6 +887,6 @@ export class WorkbookEngine {
   }
 
   get bounds(): { maxRows: number; maxCols: number } {
-    return { maxRows: MAX_ROWS, maxCols: MAX_COLS };
+    return { maxRows: 2000, maxCols: 128 };
   }
 }

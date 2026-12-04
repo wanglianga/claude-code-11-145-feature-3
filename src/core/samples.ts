@@ -152,7 +152,114 @@ export function buildStressSample(): SampleWorkbook {
 }
 
 export const SAMPLE_WORKBOOKS: SampleWorkbook[] = [
+  buildDynamicArraySample(),
   buildQuoteSample(),
   buildItemizedSample(),
   buildStressSample(),
 ];
+
+/**
+ * 动态数组样表（本任务主样例）：
+ * 1. D1 = SEQUENCE(B2,B3,B4)，初始 n=10；把 B2 在 10 / 1000 间反复改，
+ *    观察 D 列伸缩与尾部消失；按提示在 C500 旁的 D500 写普通值后扩大到 1000，
+ *    D1 即 #SPILL! 并标出障碍 D500，清空 D500 自动恢复。
+ * 2. G2 / G6 两个同列序列候选矩形相交 → 双方 #SPILL!（值相同也冲突）。
+ * 3. O2 = FILTER(J2:L13, M2:M13) 正常筛选（比较条件）；O11 全不选 → #EMPTY!；
+ *    O15 条件列 R2:R13 含空白与文本 "TRUE" → #类型错误! 并定位异常格。
+ * E 列公式演示普通引用/矩形 SUM 追到锚当前数组；A13:A22 演示比较与布尔语义。
+ */
+export function buildDynamicArraySample(): SampleWorkbook {
+  const entries: SampleEntry[] = [];
+  const put = (col: number, row1: number, raw: string): void => {
+    entries.push({ addr: at(col, row1 - 1), raw });
+  };
+
+  // —— 演示 1：SEQUENCE 长度伸缩 + 第 500 行障碍 ——
+  put(0, 1, '【演示1】SEQUENCE(n,start,step)：锚 D1 向下展开 n 行 1 列；改 B2 的 n（试 10 与 1000）');
+  put(0, 2, 'n（1..1000 整数）');
+  put(1, 2, '10');
+  put(0, 3, 'start（有理数）');
+  put(1, 3, '1');
+  put(0, 4, 'step（有理数）');
+  put(1, 4, '1');
+  put(
+    0,
+    5,
+    '冲突演练：先在 D500 输入任意普通值（如 999），再把 B2 改成 1000 → D1 显示 #SPILL!、障碍来源 D500、旧 D1:D10 整块撤下；清空 D500 后自动恢复 1000 行',
+  );
+  put(2, 500, '← 可在右侧 D500 写普通值制造溢出障碍（本格是提示，不占 D 列）');
+  put(3, 1, '=SEQUENCE(B2,B3,B4)');
+
+  put(4, 1, '普通公式引用派生格 / 矩形追锚：');
+  put(4, 2, '=D5'); // → 5
+  put(4, 3, '=D5*2'); // → 10
+  put(4, 4, '=SUM(D1:D1000)'); // 初始 n=10 → 55；n=1000 → 500500
+  put(4, 5, '=D10'); // → 10
+  put(4, 6, '=D11'); // n=10 时第 11 格已非派生 → 空白（无尾巴）
+
+  // 比较与布尔语义小演示（A13:A22，均不与 D 列溢出相交）
+  put(0, 12, '比较优先级低于算术、不链式；同类型才可比；结果为布尔');
+  put(0, 13, '=1<2');
+  put(0, 14, '=1+1=2');
+  put(0, 15, '=0.1+0.2=0.3');
+  put(0, 16, '="abc"<"abd"');
+  put(0, 17, '=TRUE=FALSE');
+  put(0, 18, '=1="1"'); // 数值 vs 文本 → #类型错误!
+  put(0, 19, '=0=TRUE'); // 数值 vs 布尔 → #类型错误!（0 不是真）
+  put(0, 20, '=1<2<3'); // 链式比较 → #语法错误!
+  put(0, 21, '=TRUE');
+  put(0, 22, '=FALSE');
+
+  // —— 演示 2：两个候选矩形交叉 ——
+  put(6, 1, '【演示2】两个候选输出矩形相交 → 双方 #SPILL!（同代先取全部候选再统一裁决，不按先后抢格；值相同也冲突）');
+  put(5, 2, '锚 G2：SEQUENCE(10) → G2:G11');
+  put(6, 2, '=SEQUENCE(10,1,1)');
+  put(7, 2, '相邻列 H 不受影响');
+  put(5, 6, '锚 G6：SEQUENCE(10) → G6:G15，与 G2 在 G6:G11 相交');
+  put(6, 6, '=SEQUENCE(10,1,1)');
+
+  // —— 演示 3：FILTER 正常 / EMPTY / 布尔错误 ——
+  put(9, 1, '编号');
+  put(10, 1, '类别');
+  put(11, 1, '数值');
+  put(12, 1, '条件 =L>50（布尔公式列）');
+  const cats = ['甲', '乙'];
+  for (let i = 1; i <= 12; i++) {
+    const r = i + 1; // 数据行 2..13
+    put(9, r, String(i));
+    put(10, r, cats[i % 2]);
+    put(11, r, String(i * 10));
+    put(12, r, `=L${r}>50`);
+  }
+
+  put(14, 1, '【演示3】FILTER(二维区域, 一列条件)：锚 O2 仅保留条件恰为 TRUE 的整行（输出 O2:Q8）');
+  put(14, 2, '=FILTER(J2:L13,M2:M13)');
+
+  // 全不选条件列 N2:N13
+  put(13, 1, '全 FALSE 条件列');
+  for (let i = 2; i <= 13; i++) put(13, i, '=FALSE');
+  put(14, 10, '全不选 → 专用 #EMPTY!（锚 O11，不造 0 行、不占输出格）');
+  put(14, 11, '=FILTER(J2:L13,N2:N13)');
+
+  // 异常条件列 R2:R13：R3 留空白、R5 放文本 "TRUE"（无等号 → 文本类型），其余 =TRUE
+  put(17, 1, '含空白/文本 TRUE 的异常条件列');
+  for (let i = 2; i <= 13; i++) {
+    if (i === 3) continue; // R3 空白条件
+    if (i === 5) {
+      put(17, i, 'TRUE'); // 文本常量，不是布尔 TRUE
+      continue;
+    }
+    put(17, i, '=TRUE');
+  }
+  put(14, 14, '条件区有空白(R3)与文本 TRUE(R5) → #类型错误! 并定位，不跳过异常条件（锚 O15）');
+  put(14, 15, '=FILTER(J2:L13,R2:R13)');
+
+  return {
+    id: 'sample-dynamic-array',
+    name: '动态数组：SEQUENCE/FILTER 溢出与冲突样表',
+    description:
+      'SEQUENCE 10/1000 伸缩与 D500 障碍冲突恢复、两个序列矩形交叉双 SPILL、FILTER 正常筛选/全不选 #EMPTY!/空白与文本条件 #类型错误!，并演示比较优先级与布尔语义；派生格只读、可查来源锚与偏移。',
+    entries,
+  };
+}
+

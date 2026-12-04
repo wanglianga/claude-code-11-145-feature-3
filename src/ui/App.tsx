@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   type CellAddr,
   addrKey,
+  formatAddr,
   parseAddr,
+  parseRect,
   rectInBounds,
 } from '../core/address';
 import type { Rect } from '../core/address';
@@ -19,7 +21,7 @@ import {
 } from '../state/actions';
 import type { StoredWorkbook } from '../core/storage';
 import { engine, useEngineVersion } from '../state/workbook';
-import { Grid, selectionRect, type Selection } from './Grid';
+import { Grid, selectionRect, type Selection, type SpillBox } from './Grid';
 import { FormulaBar } from './FormulaBar';
 import { Toolbar } from './Toolbar';
 import { Inspector } from './Inspector';
@@ -78,6 +80,11 @@ export function App() {
 
   const commitCell = useCallback(
     (addr: CellAddr, raw: string, move: 'down' | 'none' = 'none') => {
+      // 派生格只读：任何提交入口都不允许把派生格写成普通值
+      if (engine.getOwnership(addr)) {
+        setEditing(null);
+        return;
+      }
       // 幂等：blur 与 mousedown 可能先后触发，内容未变则不再产生编辑记录
       if (engine.getRaw(addr) === raw) {
         setEditing(null);
@@ -96,10 +103,20 @@ export function App() {
   const beginEdit = useCallback(
     (addr: CellAddr, initial?: string) => {
       setSelection({ anchor: addr, focus: addr });
+      const owner = engine.getOwnership(addr);
+      if (owner) {
+        // 点/按键选中派生格：只展示来源锚与偏移，不打开编辑器
+        showToast(
+          `${formatAddr(addr)} 是来源锚 ${formatAddr(owner.anchor)} 的动态数组派生格（向下偏移 ${
+            owner.offsetRow + 1
+          } 行、向右 ${owner.offsetCol + 1} 列），只读；请编辑锚点`,
+        );
+        return;
+      }
       setEditing(addr);
       setEditorText(initial !== undefined ? initial : engine.getRaw(addr));
     },
-    [],
+    [showToast],
   );
 
   const onCellMouseDown = useCallback(
@@ -165,10 +182,23 @@ export function App() {
           e.preventDefault();
           const rect = selectionRect(selection);
           const edits = [];
+          let skippedDerived = 0;
           for (let r = rect.top; r <= rect.bottom; r++)
-            for (let c = rect.left; c <= rect.right; c++)
-              edits.push({ addr: { row: r, col: c }, raw: '' });
-          engine.applyEdits(edits);
+            for (let c = rect.left; c <= rect.right; c++) {
+              const addr = { row: r, col: c };
+              // 派生格只读：Delete 不清除溢出值，只能改来源锚
+              if (engine.getOwnership(addr)) {
+                skippedDerived++;
+                continue;
+              }
+              edits.push({ addr, raw: '' });
+            }
+          if (edits.length > 0) engine.applyEdits(edits);
+          if (skippedDerived > 0) {
+            showToast(
+              `选区中有 ${skippedDerived} 个动态数组派生格，只读未清除；要收缩/删除请编辑其来源锚公式`,
+            );
+          }
           break;
         }
         case 'F2':
@@ -207,6 +237,18 @@ export function App() {
       arrowRects: rects,
     };
     // version 变化时重算
+  }, [selection.focus, version]);
+
+  // 焦点对应的溢出框：选中派生格 → 来源锚矩形；选中锚 → 自己的成功/冲突候选矩形
+  const spillBoxes = useMemo<SpillBox[]>(() => {
+    const focusKey = addrKey(selection.focus);
+    const owner = engine.getOwnership(selection.focus);
+    const targetKey = owner?.anchorKey ?? focusKey;
+    const ov = engine.getSpillOverview().find((o) => o.key === targetKey);
+    if (!ov) return [];
+    const rect = parseRect(ov.rectLabel);
+    return rect ? [{ rect, tone: ov.status === 'spill' ? 'conflict' : 'ok' }] : [];
+    // version/selection 变化时重读所有权索引
   }, [selection.focus, version]);
 
   const onFill = useCallback(() => {
@@ -327,7 +369,13 @@ export function App() {
         saved={saved}
       />
 
-      <FormulaBar engine={engine} version={version} focus={selection.focus} onCommit={(a, raw) => commitCell(a, raw)} />
+      <FormulaBar
+        engine={engine}
+        version={version}
+        focus={selection.focus}
+        onCommit={(a, raw) => commitCell(a, raw)}
+        onJump={jumpTo}
+      />
 
       <div className="main">
         <div className="sheet-area">
@@ -347,6 +395,7 @@ export function App() {
             sourceErrorKeys={sourceErrorKeys}
             showArrows={showArrows}
             arrowRects={arrowRects}
+            spillBoxes={spillBoxes}
             onGridKey={onGridKey}
           />
           <div className="status-bar">
@@ -358,6 +407,9 @@ export function App() {
             </span>
             <span>
               逻辑边 <b>{diag.logicalEdges}</b> / 实际矩形 <b>{diag.actualRanges}</b>
+            </span>
+            <span>
+              溢出派生格 <b>{diag.spillDerivedCells}</b> / 冲突锚 <b>{diag.spillConflicts}</b>
             </span>
             <span>
               等待 <b>{diag.waitingCells}</b>

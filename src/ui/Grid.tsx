@@ -2,11 +2,11 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CellAddr, Rect } from '../core/address';
 import {
   columnName,
+  formatAddr,
   MAX_COLS,
   MAX_ROWS,
 } from '../core/address';
 import type { WorkbookEngine } from '../core/engine';
-import { toDisplayString } from '../core/rational';
 
 const ROW_H = 26;
 const COL_W = 112;
@@ -28,6 +28,11 @@ export function selectionRect(sel: Selection): Rect {
   };
 }
 
+export interface SpillBox {
+  rect: Rect;
+  tone: 'ok' | 'conflict';
+}
+
 interface GridProps {
   engine: WorkbookEngine;
   version: unknown;
@@ -44,42 +49,8 @@ interface GridProps {
   sourceErrorKeys: Set<string>;
   showArrows: boolean;
   arrowRects: Rect[];
+  spillBoxes: SpillBox[];
   onGridKey: (e: React.KeyboardEvent) => void;
-}
-
-function cellDisplay(engine: WorkbookEngine, addr: CellAddr): {
-  text: string;
-  cls: string;
-  title: string;
-} {
-  const content = engine.getContent(addr);
-  if (!content) return { text: '', cls: 'blank', title: '' };
-  if (content.kind === 'number') {
-    return {
-      text: toDisplayString(content.value!),
-      cls: 'num',
-      title: `数值（精确 ${content.value!.num}/${content.value!.den}）`,
-    };
-  }
-  if (content.kind === 'text') {
-    return { text: content.raw, cls: 'text', title: '文本' };
-  }
-  const rt = engine.getRuntime(addr);
-  if (rt.status === 'waiting') {
-    return { text: '计算中…', cls: 'waiting', title: content.raw };
-  }
-  if (rt.status === 'error') {
-    return {
-      text: rt.failure?.label ?? '#错误!',
-      cls: 'error',
-      title: `${content.raw}\n${rt.failure?.detail ?? ''}\n来源：${rt.failure?.sources.join(', ') || '无'}`,
-    };
-  }
-  return {
-    text: rt.value ? toDisplayString(rt.value) : '',
-    cls: 'formula-ok',
-    title: `${content.raw}\n精确值：${rt.value ? `${rt.value.num}/${rt.value.den}` : ''}`,
-  };
 }
 
 export function Grid(props: GridProps) {
@@ -98,6 +69,7 @@ export function Grid(props: GridProps) {
     sourceErrorKeys,
     showArrows,
     arrowRects,
+    spillBoxes,
     onGridKey,
   } = props;
 
@@ -229,7 +201,7 @@ export function Grid(props: GridProps) {
               </div>
               {cols.map((c) => {
                 const addr: CellAddr = { row: r, col: c };
-                const disp = cellDisplay(engine, addr);
+                const disp = engine.getCellDisplay(addr);
                 const isFocus =
                   selection.focus.row === r && selection.focus.col === c;
                 const cls = [
@@ -247,6 +219,7 @@ export function Grid(props: GridProps) {
                   <div
                     key={c}
                     className={cls}
+                    data-addr={formatAddr(addr)}
                     style={{ flex: 'none' }}
                     title={disp.title}
                     onMouseDown={() => {
@@ -324,6 +297,29 @@ export function Grid(props: GridProps) {
               </defs>
             </svg>
           )}
+
+          {/* 动态数组溢出矩形：成功锚紫色框，冲突候选红色框（始终显示，不受箭头开关影响） */}
+          <svg
+            className="spill-layer"
+            style={{ left: HEAD_W, top: 0 }}
+            width={bodyW}
+            height={bodyH}
+          >
+            {spillBoxes.map((box, i) => (
+              <rect
+                key={`spill-${i}`}
+                x={box.rect.left * COL_W + 2}
+                y={box.rect.top * ROW_H + 2}
+                width={(box.rect.right - box.rect.left + 1) * COL_W - 4}
+                height={(box.rect.bottom - box.rect.top + 1) * ROW_H - 4}
+                fill={box.tone === 'conflict' ? 'rgba(220,38,38,0.07)' : 'rgba(124,58,237,0.07)'}
+                stroke={box.tone === 'conflict' ? '#dc2626' : '#7c3aed'}
+                strokeWidth={2}
+                strokeDasharray={box.tone === 'conflict' ? '6 3' : 'none'}
+                rx={4}
+              />
+            ))}
+          </svg>
 
           {/* 单元格编辑器 */}
           {editing && (
